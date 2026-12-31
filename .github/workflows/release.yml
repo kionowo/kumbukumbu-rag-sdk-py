@@ -1,0 +1,81 @@
+name: Publish to PyPI
+
+# By hand only. A published version can never be replaced, so the dry run is the
+# default, and a real one runs on the version's tag:
+#   gh workflow run release.yml --ref vX.Y.Z -f dry_run=false
+# PyPI trusts this repository and this file (Trusted Publishing): no token.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check the package, publish nothing
+        type: boolean
+        default: true
+
+# A half-finished publication cannot be run again: queue, never cancel.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: A real publication runs on a tag
+        if: ${{ !inputs.dry_run && github.ref_type != 'tag' }}
+        run: |
+          echo "::error::publish from the version's tag (--ref vX.Y.Z), not from $GITHUB_REF"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # main, to check the tag is on it
+      - name: The tag is the version, on main
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, the version $version"; exit 1; fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: |
+          set -euo pipefail
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      # As a user gets it: the wheel alone, outside the sources.
+      - run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/user"
+          "$RUNNER_TEMP/user/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && user/bin/python -c "import kumbukumbu_rag_sdk as k; print(k.__version__, k.__file__)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
